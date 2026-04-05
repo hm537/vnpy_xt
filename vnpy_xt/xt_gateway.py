@@ -1,12 +1,14 @@
 from datetime import datetime
 from collections.abc import Callable
 from threading import Thread
+from pathlib import Path
 from typing import Any
 
-from xtquant import (
-    xtdata,
-    xtdatacenter as xtdc
-)
+from xtquant import xtdata
+try:
+    from xtquant import xtdatacenter as xtdc
+except ImportError:
+    xtdc = None
 from xtquant import xtconstant
 from xtquant.xttrader import XtQuantTrader, XtQuantTraderCallback
 from xtquant.xttype import (
@@ -97,10 +99,12 @@ DIRECTION_VT2XT: dict[tuple, str] = {
 }
 DIRECTION_XT2VT: dict[str, tuple] = {v: k for k, v in DIRECTION_VT2XT.items()}
 
-POSDIRECTION_XT2VT: dict[int, Direction] = {
-    xtconstant.DIRECTION_FLAG_BUY: Direction.LONG,
-    xtconstant.DIRECTION_FLAG_SELL: Direction.SHORT
-}
+POSDIRECTION_XT2VT: dict[int, Direction] = {}
+
+if hasattr(xtconstant, "DIRECTION_FLAG_BUY"):
+    POSDIRECTION_XT2VT[xtconstant.DIRECTION_FLAG_BUY] = Direction.LONG
+if hasattr(xtconstant, "DIRECTION_FLAG_SELL"):
+    POSDIRECTION_XT2VT[xtconstant.DIRECTION_FLAG_SELL] = Direction.SHORT
 
 # 委托类型映射
 ORDERTYPE_VT2XT: dict[tuple, int] = {
@@ -119,6 +123,25 @@ CHINA_TZ = ZoneInfo("Asia/Shanghai")       # 中国时区
 # 全局缓存字典
 symbol_contract_map: dict[str, ContractData] = {}       # 合约数据
 symbol_limit_map: dict[str, tuple[float, float]] = {}   # 涨跌停价
+
+
+def resolve_qmt_userdata_path(path: str) -> str:
+    """兼容传入安装目录、userdata 或 userdata_mini 三种形式。"""
+    raw_path = Path(path)
+    lowered_name = raw_path.name.lower()
+
+    if lowered_name in {"userdata", "userdata_mini"}:
+        return str(raw_path)
+
+    userdata_mini = raw_path / "userdata_mini"
+    if userdata_mini.exists():
+        return str(userdata_mini)
+
+    userdata = raw_path / "userdata"
+    if userdata.exists():
+        return str(userdata)
+
+    return str(userdata_mini)
 
 
 class XtGateway(BaseGateway):
@@ -174,7 +197,7 @@ class XtGateway(BaseGateway):
 
         self.trading = setting["仿真交易"] == "是"
         if self.trading:
-            path: str = setting["QMT路径"] + "\\userdata"
+            path: str = resolve_qmt_userdata_path(setting["QMT路径"])
 
             accountid: str = setting["资金账号"]
 
@@ -359,7 +382,10 @@ class XtMdApi:
             return
 
         try:
-            self.init_xtdc()
+            if token and xtdc is not None:
+                self.init_xtdc()
+            else:
+                self.gateway.write_log("使用本地MiniQMT行情服务(client mode)")
 
             # 尝试查询合约信息，确认连接成功
             xtdata.get_instrument_detail("000001.SZ")
@@ -385,6 +411,9 @@ class XtMdApi:
 
     def init_xtdc(self) -> None:
         """初始化xtdc服务进程"""
+        if xtdc is None:
+            raise ImportError("当前xtquant不包含xtdatacenter，请使用本地MiniQMT行情服务")
+
         if not self.get_lock():
             return
 
