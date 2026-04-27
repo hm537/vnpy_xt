@@ -2,10 +2,11 @@ from datetime import datetime, timedelta, time
 from collections.abc import Callable
 
 from pandas import DataFrame
-from xtquant import (
-    xtdata,
-    xtdatacenter as xtdc
-)
+from xtquant import xtdata
+try:
+    from xtquant import xtdatacenter as xtdc
+except ImportError:
+    xtdc = None
 from filelock import FileLock, Timeout
 
 from vnpy.trader.setting import SETTINGS
@@ -43,6 +44,41 @@ EXCHANGE_VT2XT: dict[Exchange, str] = {
 CHINA_TZ = ZoneInfo("Asia/Shanghai")
 
 
+def extract_xt_timestamp(row: object) -> datetime:
+    """兼容券商xtquant把时间放在索引而不是time列的返回格式。"""
+    value = getattr(row, "time", None)
+    if value in (None, ""):
+        value = getattr(row, "Index", None)
+
+    if hasattr(value, "to_pydatetime"):
+        dt = value.to_pydatetime()
+    elif isinstance(value, datetime):
+        dt = value
+    else:
+        text = str(value).strip()
+        if not text:
+            raise ValueError("xtdata timestamp is empty")
+
+        if text.isdigit():
+            length = len(text)
+            if length == 8:
+                dt = datetime.strptime(text, "%Y%m%d")
+            elif length == 14:
+                dt = datetime.strptime(text, "%Y%m%d%H%M%S")
+            elif length >= 13:
+                dt = datetime.fromtimestamp(int(text) / 1000)
+            elif length >= 10:
+                dt = datetime.fromtimestamp(int(text))
+            else:
+                raise ValueError(f"unsupported xtdata timestamp: {text}")
+        else:
+            dt = datetime.fromisoformat(text)
+
+    if dt.tzinfo:
+        return dt.astimezone(CHINA_TZ)
+    return dt.replace(tzinfo=CHINA_TZ)
+
+
 class XtDatafeed(BaseDatafeed):
     """迅投研数据服务接口"""
 
@@ -67,7 +103,10 @@ class XtDatafeed(BaseDatafeed):
         try:
             # 使用Token连接，无需启动客户端
             if self.username != "client":
-                self.init_xtdc()
+                if xtdc is None:
+                    output("当前xtquant不包含xtdatacenter，自动切换到本地MiniQMT client模式")
+                else:
+                    self.init_xtdc()
 
             # 尝试查询合约信息，确认连接成功
             xtdata.get_instrument_detail("000001.SZ")
@@ -90,6 +129,9 @@ class XtDatafeed(BaseDatafeed):
 
     def init_xtdc(self) -> None:
         """初始化xtdc服务进程"""
+        if xtdc is None:
+            raise ImportError("当前xtquant不包含xtdatacenter，请使用client模式连接本地MiniQMT")
+
         if not self.get_lock():
             return
 
@@ -128,8 +170,7 @@ class XtDatafeed(BaseDatafeed):
 
         for tp in df.itertuples():
             # 将迅投研时间戳（K线结束时点）转换为VeighNa时间戳（K线开始时点）
-            dt: datetime = datetime.fromtimestamp(tp.time / 1000)
-            dt = dt.replace(tzinfo=CHINA_TZ)
+            dt: datetime = extract_xt_timestamp(tp)
             dt = dt - adjustment
 
             # 日线，过滤尚未走完的当日数据
@@ -204,8 +245,7 @@ class XtDatafeed(BaseDatafeed):
 
         # 遍历解析
         for tp in df.itertuples():
-            dt: datetime = datetime.fromtimestamp(tp.time / 1000)
-            dt = dt.replace(tzinfo=CHINA_TZ)
+            dt: datetime = extract_xt_timestamp(tp)
 
             bidPrice: list[float] = tp.bidPrice
             askPrice: list[float] = tp.askPrice

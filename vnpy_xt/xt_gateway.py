@@ -1,12 +1,14 @@
 from datetime import datetime
 from collections.abc import Callable
 from threading import Thread
+from pathlib import Path
 from typing import Any
 
-from xtquant import (
-    xtdata,
-    xtdatacenter as xtdc
-)
+from xtquant import xtdata
+try:
+    from xtquant import xtdatacenter as xtdc
+except ImportError:
+    xtdc = None
 from xtquant import xtconstant
 from xtquant.xttrader import XtQuantTrader, XtQuantTraderCallback
 from xtquant.xttype import (
@@ -97,10 +99,12 @@ DIRECTION_VT2XT: dict[tuple, str] = {
 }
 DIRECTION_XT2VT: dict[str, tuple] = {v: k for k, v in DIRECTION_VT2XT.items()}
 
-POSDIRECTION_XT2VT: dict[int, Direction] = {
-    xtconstant.DIRECTION_FLAG_BUY: Direction.LONG,
-    xtconstant.DIRECTION_FLAG_SELL: Direction.SHORT
-}
+POSDIRECTION_XT2VT: dict[int, Direction] = {}
+
+if hasattr(xtconstant, "DIRECTION_FLAG_BUY"):
+    POSDIRECTION_XT2VT[xtconstant.DIRECTION_FLAG_BUY] = Direction.LONG
+if hasattr(xtconstant, "DIRECTION_FLAG_SELL"):
+    POSDIRECTION_XT2VT[xtconstant.DIRECTION_FLAG_SELL] = Direction.SHORT
 
 # 委托类型映射
 ORDERTYPE_VT2XT: dict[tuple, int] = {
@@ -121,6 +125,37 @@ symbol_contract_map: dict[str, ContractData] = {}       # 合约数据
 symbol_limit_map: dict[str, tuple[float, float]] = {}   # 涨跌停价
 
 
+def resolve_qmt_userdata_path(path: str) -> str:
+    """兼容传入安装目录、userdata 或 userdata_mini 三种形式。"""
+    raw_path = Path(path)
+    lowered_name = raw_path.name.lower()
+
+    if lowered_name in {"userdata", "userdata_mini"}:
+        return str(raw_path)
+
+    userdata_mini = raw_path / "userdata_mini"
+    if userdata_mini.exists():
+        return str(userdata_mini)
+
+    userdata = raw_path / "userdata"
+    if userdata.exists():
+        return str(userdata)
+
+    return str(userdata_mini)
+
+
+def should_connect_trade_interface(setting: dict[str, Any], accountid: str, path: str) -> bool:
+    """Decide whether to enable the trading interface."""
+    explicit_setting = setting.get("交易接口", None)
+    if explicit_setting is not None:
+        return explicit_setting == "是"
+
+    # Backward compatibility for old saved configs that only contain the
+    # misleading legacy flag. If account/path are configured, connect the trade
+    # interface so account and position queries are available.
+    return bool(accountid and path)
+
+
 class XtGateway(BaseGateway):
     """
     VeighNa用于对接迅投研的实时行情接口。
@@ -133,7 +168,7 @@ class XtGateway(BaseGateway):
         "股票市场": ["是", "否"],
         "期货市场": ["是", "否"],
         "期权市场": ["是", "否"],
-        "仿真交易": ["是", "否"],
+        "交易接口": ["是", "否"],
         "账号类型": ["股票", "股票期权"],
         "QMT路径": "",
         "资金账号": ""
@@ -172,19 +207,36 @@ class XtGateway(BaseGateway):
 
         self.md_api.connect(token, stock_active, futures_active, option_active)
 
-        self.trading = setting["仿真交易"] == "是"
-        if self.trading:
-            path: str = setting["QMT路径"] + "\\userdata"
+        raw_path: str = setting.get("QMT路径", "").strip()
+        accountid: str = setting.get("资金账号", "").strip()
 
-            accountid: str = setting["资金账号"]
+        self.trading = should_connect_trade_interface(setting, accountid, raw_path)
+        if self.trading:
+            if not raw_path or not accountid:
+                self.trading = False
+                self.write_log("Trade interface skipped: missing QMT path or account ID.")
+                return
+
+            if "交易接口" not in setting and setting.get("仿真交易") == "否":
+                self.write_log(
+                    "Legacy config detected: auto enabling trade interface "
+                    "because QMT path and account ID are configured."
+                )
+
+            path: str = resolve_qmt_userdata_path(raw_path)
 
             if setting["账号类型"] == "股票":
                 account_type: str = "STOCK"
             else:
                 account_type = "STOCK_OPTION"
 
-            self.td_api.connect(path, accountid, account_type)
-            self.init_query()
+            connect_result: int = self.td_api.connect(path, accountid, account_type)
+            if not connect_result:
+                self.init_query()
+            else:
+                self.trading = False
+        else:
+            self.write_log("Trade interface disabled: market data only.")
 
     def subscribe(self, req: SubscribeRequest) -> None:
         """订阅行情"""
@@ -359,7 +411,10 @@ class XtMdApi:
             return
 
         try:
-            self.init_xtdc()
+            if token and xtdc is not None:
+                self.init_xtdc()
+            else:
+                self.gateway.write_log("使用本地MiniQMT行情服务(client mode)")
 
             # 尝试查询合约信息，确认连接成功
             xtdata.get_instrument_detail("000001.SZ")
@@ -385,6 +440,9 @@ class XtMdApi:
 
     def init_xtdc(self) -> None:
         """初始化xtdc服务进程"""
+        if xtdc is None:
+            raise ImportError("当前xtquant不包含xtdatacenter，请使用本地MiniQMT行情服务")
+
         if not self.get_lock():
             return
 
